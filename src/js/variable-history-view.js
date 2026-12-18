@@ -1248,6 +1248,23 @@ window.VariableHistoryView = {
             { border: '#D3F9D8', background: '#D3F9D8' }  // 4: 4つ前
         ]
     },
+    // Array index 用: age 0 の選択色から age 4 の黄色までの5段階。
+    STACK_PALETTES: {
+        pink: [
+            { border: '#080808ff', background: '#FF1493' },
+            { border: '#FF4F6E', background: '#FF4F6E' },
+            { border: '#FF8A4A', background: '#FF8A4A' },
+            { border: '#FFC425', background: '#FFC425' },
+            { border: '#FFFF00', background: '#FFFF00' }
+        ],
+        green: [
+            { border: '#050505ff', background: '#2F9E44' },
+            { border: '#63B633', background: '#63B633' },
+            { border: '#97CF22', background: '#97CF22' },
+            { border: '#CBE711', background: '#CBE711' },
+            { border: '#FFFF00', background: '#FFFF00' }
+        ]
+    },
         // ----------------------------
         // step4-7:
         // object mode の年輪サイズ調整用
@@ -3135,6 +3152,7 @@ window.VariableHistoryView = {
 
         const ageMap = new Map();
         const arrayElementAgeMap = new Map();
+        const arrayBindings = new Map();
         const rows = [];
 
         for (const entry of entries) {
@@ -3161,6 +3179,17 @@ window.VariableHistoryView = {
                 nodeAgeMap = this.collectArrayStackNodeAgeMap(visibleTimeline);
                 const graphObj = this.getCurrentStoredGraph();
                 const info = this.getTargetInfoFromStoredGraph(graphObj, variableName);
+                // Array index describes this binding to the current array. A
+                // variable returning to an unchanged array must not revive its
+                // previous binding as an extra occurrence of each element.
+                // Emptying/refilling the same array does not break the binding.
+                let startTime = last.timeCounter;
+                for (let i = visibleTimeline.length - 1; i >= 0; i--) {
+                    const point = visibleTimeline[i];
+                    if (!point.state.isArray || point.state.targetNodeId !== info.targetNodeId) break;
+                    startTime = point.timeCounter;
+                }
+                arrayBindings.set(variableName, { arrayNodeId: info.targetNodeId, startTime });
                 const members = this.getArrayContentsEntriesFromStoredGraph(graphObj, info.targetNodeId);
                 members.forEach((member, rank) => {
                     const key = [variableName, info.targetNodeId, member.index, member.nodeId].join("::");
@@ -3190,6 +3219,7 @@ window.VariableHistoryView = {
         return {
             ageMap,
             arrayElementAgeMap,
+            arrayBindings,
             rows
         };
     },
@@ -3286,6 +3316,17 @@ window.VariableHistoryView = {
         for (const event of allEvents) {
             const variableName = String(event.variableName ?? "");
             const paletteKey = String(event.paletteKey ?? "pink");
+
+            if (this.getGradientMode() === "stack" && event.sourceKind === "array-element") {
+                const binding = arrayMembershipResult.arrayBindings.get(variableName);
+                if (!binding || event.arrayNodeId !== binding.arrayNodeId ||
+                    Number(event.timeCounter) < Number(binding.startTime)) {
+                    // Exclude before grouping so old bindings cannot add rings
+                    // or shift shades of real occurrences in the current one.
+                    ageMap.set(this.getObjectRingEventIdentity(event), null);
+                    continue;
+                }
+            }
 
             // ----------------------------
             // A. 配列変数の場合
@@ -3557,7 +3598,8 @@ window.VariableHistoryView = {
 
     getPalette: function(paletteKey) {
         const key = this.normalizePaletteKey(paletteKey);
-        return this.PALETTES[key] || this.PALETTES.pink;
+        const palettes = this.getGradientMode() === "stack" ? this.STACK_PALETTES : this.PALETTES;
+        return palettes[key] || palettes.pink;
     },
 
     paintNodeWithPalette: function(node, paletteKey, idx) {
@@ -4026,6 +4068,7 @@ window.VariableHistoryView = {
             return {
                 exists: true,
                 isArray: true,
+                targetNodeId: info.targetNodeId,
                 nodeIds: new Set(info.arrayContentsSet)
             };
         }
