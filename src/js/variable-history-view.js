@@ -10,6 +10,9 @@ window.VariableHistoryOptions = {
     // "stack" : 配列内の index によって濃淡をつける方式
     gradientMode: "time",
 
+    // 描画だけを切り替える。アニメーションの準備状態や変化点には影響しない。
+    showArrayReferences: false,
+
     // 時系列グラデーション時の薄色化方式
     // "all"     : 古い参照も一番薄い色で残す
     // "recent5" : 現在 + 過去4つだけ残す
@@ -386,7 +389,7 @@ window.VariableHistoryOptions = {
 
     variableHasArrayInGraph: function(graphObj, variableName) {
         const targetId = this.getVariableTargetIdFromGraph(graphObj, variableName);
-        return !!targetId && !window.VariableHistoryView.isUnorderedCollectionTarget(graphObj, targetId) && targetId.includes("arr");
+        return window.VariableHistoryView.isArrayTarget(graphObj, targetId);
     },
 
     variableHasArrayInCurrentGroup: function(variableName) {
@@ -889,7 +892,30 @@ this.installDragHandle(title, panel);
         }
 
         section.appendChild(row);
+        if (items.some(item => item.optionName === "gradientMode")) {
+            this.addArrayReferenceOption(section);
+        }
         parent.appendChild(section);
+    },
+
+    addArrayReferenceOption: function(section) {
+        const arrayOption = document.createElement("div");
+        arrayOption.style.marginTop = "8px";
+        const label = document.createElement("label");
+        label.style.cssText = "display:flex;align-items:center;gap:6px;cursor:pointer;color:#444";
+        const checkbox = document.createElement("input");
+        checkbox.id = "variable-history-array-references";
+        checkbox.type = "checkbox";
+        checkbox.style.cssText = "margin:0;accent-color:#d63384;cursor:pointer";
+        checkbox.onchange = () => {
+            window.VariableHistoryOptions.showArrayReferences = checkbox.checked;
+            __$__.ObjectGraphNetwork.network.redraw();
+        };
+        label.append(checkbox, "Show array boxes and arrows");
+        arrayOption.appendChild(label);
+        section.appendChild(arrayOption);
+        this.arrayOption = arrayOption;
+        this.arrayCheckbox = checkbox;
     },
 
     createButton: function(item) {
@@ -995,6 +1021,11 @@ this.installDragHandle(title, panel);
                     canUseFadeMode: state.gradientMode === "time",
                     canUseStackShadeMode: state.gradientMode === "stack"
                 };
+
+        const canShowArrays = state.gradientMode === "time" && availability.hasArraySelection;
+        this.arrayOption.hidden = !canShowArrays;
+        this.arrayCheckbox.disabled = !canShowArrays;
+        this.arrayCheckbox.checked = opts.showArrayReferences;
 
         for (const key of Object.keys(this.buttons)) {
             const { el, item } = this.buttons[key];
@@ -1304,7 +1335,7 @@ window.VariableHistoryView = {
 
         // 配列本体は消す
         // 例: main-call24-FunctionExpression3-arr2
-            if (isArrayRootNode(id)) {
+            if (isArrayRootNode(id) || this.isArrayTarget(graphObj, id)) {
                 removalIds.add(id);
                 return false;
             }
@@ -1451,7 +1482,136 @@ window.VariableHistoryView = {
         this.installVariableArrowTracking(__$__.ObjectGraphNetwork?.network);
     },
 
-    getVariableArrowPosition: function(reference, target, bounds, scale) {
+    // 表示中のスナップショットにある選択配列だけを対象にする。
+    // 同じ配列に複数の名前がある場合も、要素ごとの矢印は一度だけ描く。
+    getSelectedArrays: function(graph) {
+        const opts = window.VariableHistoryOptions;
+        if (!graph || !opts.showArrayReferences || opts.gradientMode !== "time") return [];
+
+        const arrays = new Map();
+        for (const entry of this.getActiveRingSelectionEntries()) {
+            const id = opts.getVariableTargetIdFromGraph(graph, entry.name);
+            if (!id || !this.isArrayTarget(graph, id)) continue;
+            if (!arrays.has(id)) {
+                arrays.set(id, {
+                    names: [],
+                    paletteKey: entry.paletteKey,
+                    members: this.getArrayContentsEntriesFromStoredGraph(graph, id)
+                });
+            }
+            arrays.get(id).names.push(entry.name);
+        }
+        return Array.from(arrays.values());
+    },
+
+    // 箱は描画領域の上部に固定し、矢印の先端だけをノードの位置とズームに追従させる。
+    // vis のノード集合や、Prepare で固定した配置には加えない。
+    drawArrayReferences: function(ctx, net) {
+        const graph = this.getCurrentStoredGraph();
+        const arrays = this.getSelectedArrays(graph);
+        if (!arrays.length) return;
+
+        const width = ctx.canvas.clientWidth;
+        const scale = net.getScale();
+        if (!width || !scale) return;
+        const origin = net.DOMtoCanvas({ x: 0, y: 0 });
+        const positions = net.getPositions();
+        // 重複参照があるときは最外周のリングに矢印の先端を合わせる。
+        const outer = new Map();
+        __$__.ObjectGraphNetwork.nodes.forEach(node => {
+            const ring = node.vhObjectRing;
+            if (ring?.ringIndexFromOuter === 0) outer.set(ring.baseNodeId, node.id);
+        });
+        const left = width >= 420 ? 84 : 8; // Edit ボタンを避ける
+        const top = width >= 420 ? 12 : 42;
+        const lane = (width - left - 8) / arrays.length;
+        if (lane < 25) return;
+
+        ctx.save();
+        ctx.translate(origin.x, origin.y);
+        ctx.scale(1 / scale, 1 / scale);
+        ctx.textBaseline = "middle";
+        arrays.forEach(({ names, paletteKey, members }, i) => {
+            const green = paletteKey === "green";
+            const ink = green ? "#187343" : "#bc1765";
+            const name = names.join(", ") + " →";
+            ctx.font = "bold 12px sans-serif";
+            const labelWidth = Math.min(lane * 0.42, ctx.measureText(name).width + 6);
+            const cells = members.length ? members : [null];
+            const available = lane - labelWidth - 8;
+            const columns = Math.max(1, Math.min(cells.length, Math.floor(available / 26)));
+            const cellWidth = Math.min(36, available / columns);
+            const align = i / Math.max(1, arrays.length - 1);
+            const x = Math.round(left + i * lane + align * (available - columns * cellWidth));
+            const start = Math.round(x + labelWidth);
+
+            ctx.fillStyle = ink;
+            ctx.textAlign = "left";
+            ctx.fillText(name, x, top + 12, labelWidth - 4);
+            ctx.font = "12px sans-serif";
+            ctx.textAlign = "center";
+            ctx.strokeStyle = ink;
+            // 同じオブジェクトを指す矢印は、添字順に先端をずらす。
+            const occurrences = new Map();
+            for (const { nodeId } of members) {
+                if (!occurrences.has(nodeId)) occurrences.set(nodeId, { count: 0, next: 0 });
+                occurrences.get(nodeId).count++;
+            }
+            cells.forEach((member, j) => {
+                const col = j % columns;
+                const y = top + Math.floor(j / columns) * 24;
+                const cx = start + (col + 0.5) * cellWidth;
+                const target = member && positions[member.nodeId];
+                if (target) {
+                    const bounds = net.getBoundingBox(outer.get(member.nodeId) ?? member.nodeId);
+                    const ref = occurrences.get(member.nodeId);
+                    const offset = (ref.next++ - (ref.count - 1) / 2) * Math.min(0.6, 2.4 / ref.count);
+                    this.drawArrayArrow(ctx, net, bounds, target, cx, y + 24, offset);
+                }
+                ctx.lineWidth = 1;
+                ctx.fillStyle = green ? "#effbf3" : "#fff1f7";
+                ctx.fillRect(cx - cellWidth / 2, y, cellWidth, 24);
+                ctx.strokeRect(cx - cellWidth / 2, y, cellWidth, 24);
+                ctx.fillStyle = ink;
+                const item = member && graph.nodes[member.nodeId];
+                const label = member ? `[${member.index}]` : "[]";
+                ctx.fillText(item?.isLiteral && !target ? item.label : label, cx, y + 12, cellWidth - 3);
+            });
+        });
+        ctx.restore();
+    },
+
+    drawArrayArrow: function(ctx, net, bounds, target, x, y, offset) {
+        const point = net.canvasToDOM(target);
+        const angle = Math.atan2(y - point.y, x - point.x) + offset;
+        const end = net.canvasToDOM(this.getVariableArrowPosition(
+            { angle }, target, bounds, net.getScale(), 2
+        ));
+        const length = Math.hypot(end.x - x, end.y - y);
+        if (length < 6) return;
+
+        // 先端の向きと曲線の接線を一致させる。
+        const bend = Math.min(length / 2, 60);
+        ctx.save();
+        ctx.lineWidth = 1.5;
+        ctx.fillStyle = ctx.strokeStyle;
+        ctx.beginPath();
+        ctx.moveTo(x, y);
+        ctx.quadraticCurveTo(end.x + bend * Math.cos(angle), end.y + bend * Math.sin(angle),
+            end.x + 5 * Math.cos(angle), end.y + 5 * Math.sin(angle));
+        ctx.stroke();
+        ctx.translate(end.x, end.y);
+        ctx.rotate(angle);
+        ctx.beginPath();
+        ctx.moveTo(0, 0);
+        ctx.lineTo(8, -3.5);
+        ctx.lineTo(8, 3.5);
+        ctx.closePath();
+        ctx.fill();
+        ctx.restore();
+    },
+
+    getVariableArrowPosition: function(reference, target, bounds, scale, lengthPx = this.variableArrowLengthPx) {
         const dx = Math.cos(reference.angle);
         const dy = Math.sin(reference.angle);
         // 初回描画前には bounding box が未確定なので、通常の楕円サイズで補完する。
@@ -1461,7 +1621,7 @@ window.VariableHistoryView = {
         const ry = Number.isFinite(height) && height > 0 ? height : 15;
         const radius = 1 / Math.sqrt((dx / rx) ** 2 + (dy / ry) ** 2);
         const zoom = Number.isFinite(scale) && scale > 0 ? scale : 1;
-        const distance = radius + this.variableArrowLengthPx / zoom;
+        const distance = radius + lengthPx / zoom;
         // vis.getPositions は整数に丸めるため、比較する位置も整数に揃える。
         return {
             x: Math.round(target.x + dx * distance),
@@ -1497,6 +1657,9 @@ window.VariableHistoryView = {
                 }
             }
         };
+        net.on("beforeDrawing", ctx => {
+            if (window.VariableHistoryOptions.showArrayReferences) this.drawArrayReferences(ctx, net);
+        });
         net.__vhVariableArrowHandler = handler;
         net.on("beforeDrawing", handler);
     },
@@ -1515,8 +1678,19 @@ window.VariableHistoryView = {
         return this.getGraphAt(snap.cpID, snap.contextSensitiveID);
     },
 
+    isArrayTarget: function(graph, id) {
+        if (!id || this.isUnorderedCollectionTarget(graph, id)) return false;
+        const node = graph?.nodes?.[id];
+        if (node?.isLiteral) return false;
+        // new Array(...) には配列リテラルの -arr 番号が付かない。
+        return node?.label === "Array" || this.isArrayTargetId(id);
+    },
+
+    isArrayTargetId: function(id) {
+        return /(?:^|-)arr\d+$/.test(String(id ?? ""));
+    },
+
     // variableEdges から targetVariableName の参照先を取る
-    // 参照先IDに arr が含まれていれば配列とみなす
     getTargetInfoFromStoredGraph: function(graphObj, targetName) {
         if (!graphObj || !Array.isArray(graphObj.variableEdges) || !targetName) {
             return {
@@ -1546,7 +1720,7 @@ window.VariableHistoryView = {
         const isSet = this.isSetTarget(graphObj, targetNodeId);
         const isObject = this.isObjectTarget(graphObj, targetNodeId);
         const isUnorderedCollection = isSet || isObject;
-        const isArray = !isUnorderedCollection && !!targetNodeId && targetNodeId.includes("arr");
+        const isArray = this.isArrayTarget(graphObj, targetNodeId);
 
         return {
             targetNodeId,
@@ -1886,10 +2060,6 @@ window.VariableHistoryView = {
         return from || null;
     },
 
-    isArrayTargetId: function(id) {
-        return String(id ?? "").includes("arr");
-    },
-
     collectObjectVariableReferencesInGraph: function(graphObj, objectNodeId) {
         const targetObjectId = String(objectNodeId ?? "").trim();
         const refs = [];
@@ -1914,7 +2084,7 @@ window.VariableHistoryView = {
             // ----------------------------
             const isSet = this.isSetTarget(graphObj, targetId);
             const isObject = this.isObjectTarget(graphObj, targetId);
-            if (!isSet && !isObject && !this.isArrayTargetId(targetId)) {
+            if (!isSet && !isObject && !this.isArrayTarget(graphObj, targetId)) {
                 if (targetId === targetObjectId) {
                     refs.push({
                         variableName,
