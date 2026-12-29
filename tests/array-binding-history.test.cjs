@@ -184,3 +184,68 @@ test('Time keeps all binding episodes while switching modes or moving backward i
     const rawEvents = h.view.buildObjectVariableHistory('C').eventRows.filter(r=>r.variableName==='queue');
     assert.equal(rawEvents.length,2);
 });
+
+test('Combined display retains every index, ignores unchanged steps and never reads future steps', () => {
+    const h = harness([['A'], ['A'], ['A','B'], ['A','B','A'], ['B'], []].map(one =>
+        ({ contents: {one}, bindings: {queue: 'one'} })));
+    const rows = () => h.view.getComparisonRows(h.view.getCurrentStoredGraph());
+    h.show(3);
+    assert.equal(rows().length, 0);
+    Object.assign(h.settings, {combined:true, gradientMode:'time'});
+    const positions = rows()[0];
+    assert.deepEqual([...positions.marks.get('A')], [0, 2]);
+    assert.deepEqual([...positions.marks.get('B')], [1]);
+    h.settings.gradientMode = 'stack';
+    const periods = rows()[0];
+    assert.equal(periods.length, 3);
+    assert.deepEqual([...periods.marks.get('A')], [0, 1, 2]);
+    assert.deepEqual([...periods.marks.get('B')], [1, 2]);
+    assert.equal(periods.members.length, 0);
+    h.show(5);
+    assert.deepEqual(Array.from(rows()[0].members, m => [m.nodeId, m.age]), [['B',1], ['A',2]]);
+    h.show(4);
+    assert.deepEqual(Array.from(rows()[0].members, m => m.nodeId), ['A']);
+    h.show(3);
+    assert.equal(rows()[0].members.length, 0);
+});
+
+test('Time marks retain gaps, while returning nodes leave the list of removed nodes', () => {
+    const h = harness([['A'], [], ['A'], ['B'], ['C'], ['D'], ['E'], []].map(one =>
+        ({ contents: {one}, bindings: {queue:'one'} })));
+    h.settings.combined = true;
+    const row = () => h.view.getComparisonRows(h.view.getCurrentStoredGraph())[0];
+    h.show(2);
+    assert.deepEqual([...row().marks.get('A')], [0, 2]);
+    assert.equal(row().members.length, 0);
+    h.show(7);
+    assert.equal(row().members.length, 5);
+    h.settings.fadeMode = 'recent5';
+    assert.deepEqual(Array.from(row().members, m => m.nodeId), ['E','D','C','B']);
+    assert.equal(row().marks.has('A'), false);
+});
+
+test('Shared arrays merge index rows but preserve the history of each variable', () => {
+    const h = harness(twoExchanges, {selectedEntries:selectedRoles});
+    h.show(1);
+    h.settings.combined = true;
+    const rows = () => h.view.getComparisonRows(h.view.getCurrentStoredGraph());
+    assert.equal(rows().length, 2);
+    assert.equal(rows()[0].members.length, 2);
+    assert.equal(rows()[1].members.length, 0);
+    h.settings.gradientMode = 'time';
+    assert.equal(rows().length, 1);
+    assert.deepEqual([...rows()[0].names], ['active','passive']);
+});
+
+test('Changing the gradient or the secondary display keeps the prepared animation key', () => {
+    const {settings} = harness(twoExchanges, {selectedEntries:selectedRoles});
+    const key = settings.getAnimationOptionKey();
+    for (const gradientMode of ['time', 'stack']) {
+        for (const secondaryView of ['arrows', 'ticks', 'linked']) {
+            Object.assign(settings, {combined:true, gradientMode, secondaryView});
+            assert.equal(settings.getAnimationOptionKey(), key);
+        }
+    }
+    settings.displayMode = 'object';
+    assert.notEqual(settings.getAnimationOptionKey(), key);
+});
