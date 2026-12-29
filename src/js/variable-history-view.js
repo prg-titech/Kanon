@@ -10,8 +10,9 @@ window.VariableHistoryOptions = {
     // "stack" : 配列内の index によって濃淡をつける方式
     gradientMode: "time",
 
-    // 描画だけを切り替える。アニメーションの準備状態や変化点には影響しない。
-    showArrayReferences: false,
+    // 単独表示では gradientMode が選択中の項目。両方なら他方を補助表示する。
+    combined: false,
+    secondaryView: "arrows",
 
     // 時系列グラデーション時の薄色化方式
     // "all"     : 古い参照も一番薄い色で残す
@@ -30,6 +31,7 @@ window.VariableHistoryOptions = {
     allowedValues: {
         displayMode: new Set(["variable", "object"]),
         gradientMode: new Set(["time", "stack"]),
+        secondaryView: new Set(["arrows", "ticks", "linked"]),
         fadeMode: new Set(["all", "recent5"]),
         stackShadeMode: new Set(["tailDark", "headDark"])
     },
@@ -38,6 +40,8 @@ window.VariableHistoryOptions = {
         return {
             displayMode: this.displayMode,
             gradientMode: this.gradientMode,
+            combined: this.combined,
+            secondaryView: this.secondaryView,
             fadeMode: this.fadeMode,
             stackShadeMode: this.stackShadeMode
         };
@@ -48,14 +52,30 @@ window.VariableHistoryOptions = {
     // animation の prepare 判定に使う option key
     // ----------------------------
     getAnimationOptionKey: function() {
-        const state = this.getState();
+        // getMergedSignature は配列の順序・重複を含み、描画方法には依存しない。
+        return `displayMode=${this.displayMode}`;
+    },
 
-        return [
-            `displayMode=${state.displayMode}`,
-            `gradientMode=${state.gradientMode}`,
-            `fadeMode=${state.fadeMode}`,
-            `stackShadeMode=${state.stackShadeMode}`
-        ].join(";");
+    toggleMapping: function(mode) {
+        if (!this.allowedValues.gradientMode.has(mode) || !this.canUseStackMode()) return;
+        if (!this.combined && this.gradientMode === mode) return;
+        const previous = this.gradientMode;
+        this.combined = !this.combined;
+        if (!this.combined) this.gradientMode = mode === "time" ? "stack" : "time";
+        window.VariableHistoryOptionsUI.render();
+        this.refreshDisplay(previous !== this.gradientMode);
+    },
+
+    refreshDisplay: function(recolor) {
+        const ac = window.AnimationController;
+        if (!recolor) {
+            __$__.ObjectGraphNetwork.network.redraw();
+        } else if (ac?.isPrepared && ac.displayedKey && ac.isPreparedSelectionStillCurrent()) {
+            // 変更点の間のスナップショットでも、再生位置・タイマー・倍率を保つ。
+            ac.applySnapshot(null, ac.displayedKey);
+        } else {
+            this.requestRedraw();
+        }
     },
 
     isValidOptionName: function(optionName) {
@@ -133,8 +153,7 @@ window.VariableHistoryOptions = {
             normalizeResult
         });
 
-        // option が変わったら、古い animation prepare は使えないのでリセットする
-        const shouldResetAnimation = options.resetAnimation !== false;
+        const shouldResetAnimation = name === "displayMode" && options.resetAnimation !== false;
         const shouldRenderUI = options.renderUI !== false;
         const shouldRedraw = options.redraw === true;
 
@@ -151,7 +170,7 @@ window.VariableHistoryOptions = {
         }
 
         if (shouldRedraw) {
-            this.requestRedraw();
+            this.refreshDisplay(name !== "secondaryView");
         }
 
         return true;
@@ -453,8 +472,7 @@ window.VariableHistoryOptions = {
     },
 
     canUseFadeMode: function() {
-        // 薄色化指定は「時系列グラデーション」のときだけ意味がある
-        return this.gradientMode === "time";
+        return this.gradientMode === "time" || this.combined;
     },
 
     canUseStackShadeMode: function() {
@@ -515,15 +533,15 @@ window.VariableHistoryOptions = {
             this.stackShadeMode = "tailDark";
         }
 
-        // 配列変数がない、または object mode の場合は stack を使えない
-        if (this.gradientMode === "stack" && !this.canUseStackMode()) {
+        if ((this.gradientMode === "stack" || this.combined) && !this.canUseStackMode()) {
             reasons.push({
-                optionName: "gradientMode",
-                from: "stack",
+                optionName: "mapping",
+                from: this.combined ? "both" : "stack",
                 to: "time",
                 reason: "Array index requires at least one array variable selection"
             });
             this.gradientMode = "time";
+            this.combined = false;
         }
 
         return {
@@ -626,7 +644,33 @@ this.installDragHandle(title, panel);
             }
         ]);
 
-        this.addSection(panel, "Color Mapping", [
+        const heading = document.createElement("div");
+        heading.textContent = "Visualize";
+        heading.style.cssText = "font-weight:600;color:#555;margin:8px 0 4px";
+        panel.appendChild(heading);
+        const mappings = document.createElement("div");
+        mappings.style.cssText = "display:flex;gap:6px;flex-wrap:wrap";
+        mappings.setAttribute("role", "group");
+        mappings.setAttribute("aria-label", "Information to visualize");
+        this.mappingInputs = {};
+        for (const mode of ["time", "stack"]) {
+            const label = document.createElement("label");
+            label.style.cssText = "display:flex;align-items:center;gap:5px;border:1px solid #ddd;border-radius:16px;padding:5px 9px";
+            const input = document.createElement("input");
+            input.type = "checkbox";
+            input.id = "variable-history-show-" + mode;
+            input.style.cssText = "accent-color:#d63384;margin:0;cursor:inherit";
+            input.onchange = () => window.VariableHistoryOptions.toggleMapping(mode);
+            label.append(input, this.getGradientModeLabel(mode));
+            mappings.appendChild(label);
+            this.mappingInputs[mode] = input;
+        }
+        panel.appendChild(mappings);
+
+        this.comparison = document.createElement("div");
+        this.comparison.id = "variable-history-comparison";
+        panel.appendChild(this.comparison);
+        this.addSection(this.comparison, "Gradient", [
             {
                 key: "gradientMode_time",
                 label: "Time",
@@ -643,6 +687,19 @@ this.installDragHandle(title, panel);
                 title: "Use color intensity to show positions in an array-like variable."
             }
         ]);
+
+        this.secondaryTitle = this.addSection(this.comparison, "Secondary display", [
+            { key: "secondaryView_arrows", label: "Arrows", optionName: "secondaryView",
+              value: "arrows", title: "Show array boxes and arrows with index or time numbers" },
+            { key: "secondaryView_ticks", label: "Ticks", optionName: "secondaryView",
+              value: "ticks", title: "Mark positions or reference periods below nodes" },
+            { key: "secondaryView_linked", label: "Linked view", optionName: "secondaryView",
+              value: "linked", title: "Highlight matching list items and tree nodes" }
+        ]);
+        this.legend = document.createElement("div");
+        this.legend.style.cssText = "color:#555;margin-top:5px;line-height:1.4;min-height:2.8em";
+        this.legend.setAttribute("aria-live", "polite");
+        this.comparison.appendChild(this.legend);
 
         this.addSection(panel, "History Range", [
         {
@@ -692,6 +749,53 @@ this.installDragHandle(title, panel);
             lineHeight: "1.4"
         });
         panel.appendChild(info);
+
+        const header = document.createElement("div");
+        const content = document.createElement("div");
+        const toggle = document.createElement("button");
+
+        Object.assign(panel.style, {
+            display: "flex", flexDirection: "column",
+            maxHeight: "calc(100vh - 38px)", maxWidth: "calc(100vw - 38px)"
+        });
+        header.style.cssText = "display:flex;align-items:center;gap:8px;flex-shrink:0";
+        Object.assign(title.style, { flex: "1", marginBottom: "0", touchAction: "none" });
+        content.id = "variable-history-options-content";
+        content.style.overflowY = "auto";
+
+        toggle.type = "button";
+        toggle.style.cssText = "width:24px;height:24px;padding:0;border:1px solid #ddd;border-radius:6px;background:white;color:#333;font-size:16px;cursor:pointer";
+        toggle.setAttribute("aria-controls", content.id);
+
+        const setExpanded = (open) => {
+            content.hidden = !open;
+            toggle.textContent = open ? "−" : "+";
+            toggle.title = (open ? "Collapse " : "Expand ") + title.textContent;
+            toggle.setAttribute("aria-label", toggle.title);
+            toggle.setAttribute("aria-expanded", String(open));
+        };
+        toggle.onclick = (e) => {
+            e.stopPropagation();
+            setExpanded(content.hidden);
+        };
+        setExpanded(true);
+
+        header.append(title, toggle);
+        content.append(...panel.children);
+        panel.append(header, content);
+
+        this.resizeObserver?.disconnect();
+        this.resizeObserver = new ResizeObserver(() => {
+            const { left, top } = panel.getBoundingClientRect();
+            const pos = this.clampPanelPosition(left, top, panel);
+            if (top !== pos.top) panel.style.top = pos.top + "px";
+            if (left !== pos.left) {
+                panel.style.right = "auto";
+                panel.style.left = pos.left + "px";
+            }
+        });
+        this.resizeObserver.observe(panel);
+        this.resizeObserver.observe(document.documentElement);
 
         document.body.appendChild(panel);
         this.panelEl = panel;
@@ -892,30 +996,8 @@ this.installDragHandle(title, panel);
         }
 
         section.appendChild(row);
-        if (items.some(item => item.optionName === "gradientMode")) {
-            this.addArrayReferenceOption(section);
-        }
         parent.appendChild(section);
-    },
-
-    addArrayReferenceOption: function(section) {
-        const arrayOption = document.createElement("div");
-        arrayOption.style.marginTop = "8px";
-        const label = document.createElement("label");
-        label.style.cssText = "display:flex;align-items:center;gap:6px;cursor:pointer;color:#444";
-        const checkbox = document.createElement("input");
-        checkbox.id = "variable-history-array-references";
-        checkbox.type = "checkbox";
-        checkbox.style.cssText = "margin:0;accent-color:#d63384;cursor:pointer";
-        checkbox.onchange = () => {
-            window.VariableHistoryOptions.showArrayReferences = checkbox.checked;
-            __$__.ObjectGraphNetwork.network.redraw();
-        };
-        label.append(checkbox, "Show array boxes and arrows");
-        arrayOption.appendChild(label);
-        section.appendChild(arrayOption);
-        this.arrayOption = arrayOption;
-        this.arrayCheckbox = checkbox;
+        return title;
     },
 
     createButton: function(item) {
@@ -1022,10 +1104,30 @@ this.installDragHandle(title, panel);
                     canUseStackShadeMode: state.gradientMode === "stack"
                 };
 
-        const canShowArrays = state.gradientMode === "time" && availability.hasArraySelection;
-        this.arrayOption.hidden = !canShowArrays;
-        this.arrayCheckbox.disabled = !canShowArrays;
-        this.arrayCheckbox.checked = opts.showArrayReferences;
+        for (const [mode, input] of Object.entries(this.mappingInputs)) {
+            input.checked = state.combined || state.gradientMode === mode;
+            input.disabled = !availability.hasArraySelection || (!state.combined && input.checked);
+            const label = input.parentElement;
+            label.style.cursor = input.disabled ? "default" : "pointer";
+            label.style.opacity = input.disabled && !input.checked ? "0.4" : "1";
+            label.style.background = input.checked ? "#fff0f6" : "#fff";
+            label.style.borderColor = input.checked ? "#ff69b4" : "#ddd";
+            label.style.color = input.checked ? "#b51b62" : "#333";
+            label.title = input.checked && !state.combined ? "Select the other option to show both." : "";
+        }
+        this.comparison.hidden = !state.combined;
+        const showIndex = state.gradientMode === "time";
+        this.secondaryTitle.textContent = showIndex ? "Array index display" : "Time display";
+        const hints = showIndex ? {
+            arrows: "Boxes show the current array indices.",
+            ticks: "Left to right · first to last index",
+            linked: "First to last index. Click an item or node."
+        } : {
+            arrows: "Removed nodes · #1 is the most recent.",
+            ticks: "Left to right · past to present. Filled while in the array.",
+            linked: "Removed nodes · oldest first. Click an item or node."
+        };
+        this.legend.textContent = hints[state.secondaryView];
 
         for (const key of Object.keys(this.buttons)) {
             const { el, item } = this.buttons[key];
@@ -1043,6 +1145,7 @@ this.installDragHandle(title, panel);
             }
 
             el.disabled = !isEnabled;
+            el.setAttribute("aria-pressed", String(isActive));
 
             if (isActive) {
                 el.style.background = "#fff0f6";
@@ -1083,8 +1186,8 @@ this.installDragHandle(title, panel);
                 <div>${this.getSelectedLabel()}</div>
                 <div>Selected from: ${displayModeLabel}</div>
                 <div>Array variable: ${arrayLabel}</div>
-                <div>Color mapping: ${gradientModeLabel}</div>
-                <div>History range: ${fadeModeLabel}</div>
+                <div>Gradient: ${gradientModeLabel}</div>
+                <div>History range: ${availability.canUseFadeMode ? fadeModeLabel : "not used"}</div>
                 ${indexLine}
             `;
         }
@@ -1483,32 +1586,105 @@ window.VariableHistoryView = {
     },
 
     // 表示中のスナップショットにある選択配列だけを対象にする。
-    // 同じ配列に複数の名前がある場合も、要素ごとの矢印は一度だけ描く。
+    // 同じ配列を指す別名は、添字を表示する時だけ一行にまとめる。
     getSelectedArrays: function(graph) {
         const opts = window.VariableHistoryOptions;
-        if (!graph || !opts.showArrayReferences || opts.gradientMode !== "time") return [];
+        if (!graph || !opts.combined) return [];
 
         const arrays = new Map();
         for (const entry of this.getActiveRingSelectionEntries()) {
             const id = opts.getVariableTargetIdFromGraph(graph, entry.name);
             if (!id || !this.isArrayTarget(graph, id)) continue;
-            if (!arrays.has(id)) {
-                arrays.set(id, {
+            // 同じ配列でも、そこに至るまでの履歴は変数ごとに異なる。
+            const key = opts.gradientMode === "time" ? id : entry.name;
+            if (!arrays.has(key)) {
+                arrays.set(key, {
                     names: [],
                     paletteKey: entry.paletteKey,
                     members: this.getArrayContentsEntriesFromStoredGraph(graph, id)
                 });
             }
-            arrays.get(id).names.push(entry.name);
+            arrays.get(key).names.push(entry.name);
         }
         return Array.from(arrays.values());
+    },
+
+    // 横軸は経過秒数ではなく、配列（重複・並びを含む）の変化点。
+    // 別の変数の更新だけでは目盛りを増やさない。
+    arrayHistorySteps: function(name, graph) {
+        const steps = [];
+        let previous = null;
+        for (const { g, timeCounter } of this.collectSnapshotsForCurrentTarget()) {
+            if (timeCounter > graph.timeCounter) break;
+            const id = window.VariableHistoryOptions.getVariableTargetIdFromGraph(g, name);
+            const array = this.isArrayTarget(g, id);
+            const members = array ? this.getArrayContentsEntriesFromStoredGraph(g, id) : [];
+            const key = array ? JSON.stringify([id, members.map(m => [m.index, m.nodeId])]) : "";
+            if (key !== previous) {
+                steps.push({ state: { exists: array, nodeIds: new Set(members.map(m => m.nodeId)) } });
+                previous = key;
+            }
+            if (g === graph) break;
+        }
+        return steps;
+    },
+
+    // パン・ズーム・ホバーによる再描画では履歴を再走査しない。
+    getComparisonRows: function(graph) {
+        const opts = window.VariableHistoryOptions;
+        if (!graph || !opts.combined) return [];
+        const key = JSON.stringify([opts.gradientMode, opts.fadeMode,
+            this.getActiveRingSelectionEntries().map(e => [e.name, e.paletteKey])]);
+        if (this.comparisonCache?.graph === graph && this.comparisonCache.key === key) {
+            return this.comparisonCache.rows;
+        }
+        const rows = this.getSelectedArrays(graph);
+        for (const row of rows) {
+            row.marks = new Map();
+            row.ink = row.paletteKey === "green" ? "#187343" : "#bc1765";
+            const mark = (id, pos) => {
+                if (!row.marks.has(id)) row.marks.set(id, []);
+                row.marks.get(id).push(pos);
+            };
+            if (opts.gradientMode === "time") {
+                row.length = 0;
+                for (const { nodeId, index } of row.members) {
+                    row.length = Math.max(row.length, index + 1);
+                    mark(nodeId, index);
+                }
+            } else {
+                const steps = this.arrayHistorySteps(row.names[0], graph);
+                const { currentSet, removedHistory } = this.buildArrayRecentRemovedModel(steps);
+                // Time と同じく、復帰した要素は取り出し履歴から除く。
+                row.members = removedHistory
+                    .filter((_, i) => this.normalizeAgeByFadeMode(i + 1) !== null)
+                    .map((nodeId, i) => ({ nodeId, age: i + 1 }));
+                const visible = new Set([...currentSet, ...row.members.map(m => m.nodeId)]);
+                row.length = steps.length;
+                steps.forEach(({ state }, i) => {
+                    for (const id of state.nodeIds) if (visible.has(id)) mark(id, i);
+                });
+            }
+        }
+        this.comparisonCache = { graph, key, rows };
+        return rows;
+    },
+
+    getOuterRingIds: function() {
+        const outer = new Map();
+        __$__.ObjectGraphNetwork.nodes.forEach(node => {
+            const ring = node.vhObjectRing;
+            if (ring?.ringIndexFromOuter === 0) outer.set(ring.baseNodeId, node.id);
+        });
+        return outer;
     },
 
     // 箱は描画領域の上部に固定し、矢印の先端だけをノードの位置とズームに追従させる。
     // vis のノード集合や、Prepare で固定した配置には加えない。
     drawArrayReferences: function(ctx, net) {
         const graph = this.getCurrentStoredGraph();
-        const arrays = this.getSelectedArrays(graph);
+        const arrays = this.getComparisonRows(graph);
+        const showTime = this.getGradientMode() === "stack";
         if (!arrays.length) return;
 
         const width = ctx.canvas.clientWidth;
@@ -1517,11 +1693,7 @@ window.VariableHistoryView = {
         const origin = net.DOMtoCanvas({ x: 0, y: 0 });
         const positions = net.getPositions();
         // 重複参照があるときは最外周のリングに矢印の先端を合わせる。
-        const outer = new Map();
-        __$__.ObjectGraphNetwork.nodes.forEach(node => {
-            const ring = node.vhObjectRing;
-            if (ring?.ringIndexFromOuter === 0) outer.set(ring.baseNodeId, node.id);
-        });
+        const outer = this.getOuterRingIds();
         const left = width >= 420 ? 84 : 8; // Edit ボタンを避ける
         const top = width >= 420 ? 12 : 42;
         const lane = (width - left - 8) / arrays.length;
@@ -1531,10 +1703,9 @@ window.VariableHistoryView = {
         ctx.translate(origin.x, origin.y);
         ctx.scale(1 / scale, 1 / scale);
         ctx.textBaseline = "middle";
-        arrays.forEach(({ names, paletteKey, members }, i) => {
+        arrays.forEach(({ names, paletteKey, members, ink }, i) => {
             const green = paletteKey === "green";
-            const ink = green ? "#187343" : "#bc1765";
-            const name = names.join(", ") + " →";
+            const name = names.join(", ") + (showTime ? " · removed" : " →");
             ctx.font = "bold 12px sans-serif";
             const labelWidth = Math.min(lane * 0.42, ctx.measureText(name).width + 6);
             const cells = members.length ? members : [null];
@@ -1574,11 +1745,172 @@ window.VariableHistoryView = {
                 ctx.strokeRect(cx - cellWidth / 2, y, cellWidth, 24);
                 ctx.fillStyle = ink;
                 const item = member && graph.nodes[member.nodeId];
-                const label = member ? `[${member.index}]` : "[]";
-                ctx.fillText(item?.isLiteral && !target ? item.label : label, cx, y + 12, cellWidth - 3);
+                const label = showTime ? (member ? "#" + member.age : "–")
+                    : (member ? `[${member.index}]` : "[]");
+                ctx.fillText(!showTime && item?.isLiteral && !target ? item.label : label, cx, y + 12, cellWidth - 3);
             });
         });
         ctx.restore();
+    },
+
+    // ノード本体の倍率にかかわらず、目盛りの高さは画面上で一定に保つ。
+    drawArrayTicks: function(ctx, net, rows) {
+        const outer = this.getOuterRingIds();
+        const positions = net.getPositions();
+        const offsets = new Map();
+        const origin = net.DOMtoCanvas({ x: 0, y: 0 });
+        ctx.save();
+        ctx.translate(origin.x, origin.y);
+        ctx.scale(1 / net.getScale(), 1 / net.getScale());
+        for (const { marks, length, ink } of rows) {
+            for (const [id, ticks] of marks) {
+                const pos = positions[id];
+                if (!pos || !length) continue;
+                const bounds = net.getBoundingBox(outer.get(id) ?? id);
+                const { x, y } = net.canvasToDOM({ x: pos.x, y: bounds.bottom });
+                const w = Math.round(Math.min(70, Math.max(36, (bounds.right - bounds.left) * net.getScale())));
+                const left = Math.round(x - w / 2);
+                const top = Math.round(y + 2) + (offsets.get(id) || 0);
+                offsets.set(id, (offsets.get(id) || 0) + 9);
+                ctx.fillStyle = "#fff";
+                ctx.fillRect(left - 1, top - 1, w + 2, 8);
+                const cell = w / length;
+                const gap = cell >= 7 ? 2 : cell >= 3 ? 1 : 0;
+                const fill = i => ctx.fillRect(left + Math.floor(i * cell), top,
+                    Math.max(1, Math.floor((i + 1) * cell) - Math.floor(i * cell) - gap), 6);
+                ctx.fillStyle = "#d9dfe4";
+                if (gap) {
+                    for (let i = 0; i < length; i++) fill(i);
+                } else {
+                    ctx.fillRect(left, top, w, 6);
+                }
+                ctx.fillStyle = ink;
+                for (const tick of ticks) fill(tick);
+            }
+        }
+        ctx.restore();
+    },
+
+    // 表示用の値だけを取り出す。対応付けには値でなくオブジェクト ID を使う。
+    arrayItemLabel: function(graph, id) {
+        const node = graph.nodes[id];
+        if (node?.isLiteral) return node.label;
+        const property = graph.edges.find(e => String(e.from) === id &&
+            ["val", "value", "name", "key", "id"].includes(e.label) && graph.nodes[e.to]?.isLiteral);
+        return property ? graph.nodes[property.to].label : node?.label || id;
+    },
+
+    installComparison: function(net) {
+        if (!__$__.ObjectGraphNetwork.container) return;
+        const list = document.createElement("div");
+        list.id = "variable-history-linked-view";
+        list.style.cssText = "position:absolute;top:10px;left:84px;right:8px;max-height:30%;overflow:auto;z-index:3;font:12px sans-serif;pointer-events:none";
+        list.hidden = true;
+        __$__.ObjectGraphNetwork.container.appendChild(list);
+        let rendered = null;
+        let hovered = null;
+        let pinned = null;
+        const refresh = () => net.redraw();
+        const pointAt = id => {
+            if (id !== hovered) {
+                hovered = id;
+                refresh();
+            }
+        };
+        const toggle = id => {
+            pinned = id === pinned ? null : id;
+            refresh();
+        };
+        const baseId = id => __$__.ObjectGraphNetwork.nodes.get(id)?.vhObjectRing?.baseNodeId ?? String(id);
+        net.on("hoverNode", e => { if (rendered) pointAt(baseId(e.node)); });
+        net.on("blurNode", () => { if (rendered) pointAt(null); });
+        net.on("click", e => {
+            if (rendered) toggle(e.nodes?.length ? baseId(e.nodes[0]) : null);
+        });
+
+        const buildList = (rows, graph) => {
+            const showTime = this.getGradientMode() === "stack";
+            const positions = net.getPositions();
+            list.replaceChildren();
+            for (const { names, members, ink } of rows) {
+                const line = document.createElement("div");
+                line.style.cssText = "display:flex;align-items:center;gap:4px;max-width:100%;width:fit-content;box-sizing:border-box;overflow-x:auto;pointer-events:auto;background:rgba(255,255,255,.96);padding:3px 5px;border-radius:5px";
+                const title = document.createElement("strong");
+                title.style.cssText = "white-space:nowrap;color:" + ink;
+                title.textContent = names.join(", ") + (showTime ? " · removed" : " · first → last");
+                line.appendChild(title);
+                if (!members.length) line.append(" —");
+                // 取り出し順は左が古く、右が直近。配列は元の添字順。
+                for (const member of showTime ? [...members].reverse() : members) {
+                    const id = member.nodeId;
+                    const button = document.createElement("button");
+                    button.type = "button";
+                    button.dataset.nodeId = id;
+                    button.style.cssText = "flex:none;min-width:28px;max-width:115px;padding:4px 6px;border-radius:5px;font:600 12px sans-serif;overflow:hidden;white-space:nowrap;text-overflow:ellipsis";
+                    button.textContent = this.arrayItemLabel(graph, id);
+                    const key = showTime ? "removed #" + member.age : "[" + member.index + "]";
+                    button.title = names.join(", ") + " " + key + " · " + button.textContent;
+                    button.setAttribute("aria-label", button.title);
+                    button.disabled = !positions[id];
+                    button.style.cursor = button.disabled ? "default" : "pointer";
+                    button.onpointerenter = button.onfocus = () => pointAt(id);
+                    button.onpointerleave = button.onblur = () => pointAt(null);
+                    button.onclick = () => toggle(id);
+                    line.appendChild(button);
+                }
+                list.appendChild(line);
+            }
+        };
+
+        net.on("beforeDrawing", ctx => {
+            const opts = window.VariableHistoryOptions;
+            if (opts.combined && opts.secondaryView === "arrows") this.drawArrayReferences(ctx, net);
+        });
+        net.on("afterDrawing", ctx => {
+            const opts = window.VariableHistoryOptions;
+            if (!rendered && (!opts.combined || opts.secondaryView === "arrows")) return;
+            const graph = this.getCurrentStoredGraph();
+            const rows = opts.combined ? this.getComparisonRows(graph) : [];
+            if (opts.secondaryView !== "linked" || !rows.length) {
+                if (rendered) {
+                    rendered = hovered = pinned = null;
+                    list.hidden = true;
+                    list.replaceChildren();
+                }
+                if (rows.length && opts.secondaryView === "ticks") this.drawArrayTicks(ctx, net, rows);
+                return;
+            }
+            if (rendered !== rows) {
+                rendered = rows;
+                hovered = pinned = null;
+                buildList(rows, graph);
+                list.hidden = false;
+            }
+            const narrow = ctx.canvas.clientWidth < 420;
+            list.style.left = narrow ? "8px" : "84px";
+            list.style.top = narrow ? "42px" : "10px";
+            const id = hovered ?? pinned;
+            let linked = false;
+            for (const button of list.querySelectorAll("button")) {
+                const active = button.dataset.nodeId === id;
+                linked ||= active;
+                button.setAttribute("aria-pressed", String(button.dataset.nodeId === pinned));
+                button.style.background = active ? "#086862" : "#f4f7f8";
+                button.style.color = active ? "white" : "#263341";
+                button.style.border = active ? "1px solid #086862" : "1px solid #ced9dd";
+            }
+            if (!linked || !net.getPositions([id])[id]) return;
+            const b = net.getBoundingBox(this.getOuterRingIds().get(id) ?? id);
+            const pad = 4 / net.getScale();
+            ctx.save();
+            ctx.beginPath();
+            ctx.ellipse((b.left + b.right) / 2, (b.top + b.bottom) / 2,
+                (b.right - b.left) / 2 + pad, (b.bottom - b.top) / 2 + pad, 0, 0, 2 * Math.PI);
+            ctx.strokeStyle = "#086862";
+            ctx.lineWidth = 2.5 / net.getScale();
+            ctx.stroke();
+            ctx.restore();
+        });
     },
 
     drawArrayArrow: function(ctx, net, bounds, target, x, y, offset) {
@@ -1657,9 +1989,7 @@ window.VariableHistoryView = {
                 }
             }
         };
-        net.on("beforeDrawing", ctx => {
-            if (window.VariableHistoryOptions.showArrayReferences) this.drawArrayReferences(ctx, net);
-        });
+        this.installComparison(net);
         net.__vhVariableArrowHandler = handler;
         net.on("beforeDrawing", handler);
     },
@@ -3000,6 +3330,33 @@ window.VariableHistoryView = {
                 )
             )
             .filter(Boolean);
+
+        // 各参照が表示中のスナップショットでも続いているかを判定する。
+        const snap = __$__.Context.SnapshotContext;
+        const activeIds = new Set();
+        for (const row of ringResult.history.rawRows) {
+            if (row.cpID === String(snap.cpID) &&
+                row.contextID === String(snap.contextSensitiveID)) {
+                activeIds.add(row.referenceId);
+            }
+        }
+
+        // 濃淡はそのまま保ち、現在の参照だけに黒縁を付ける。
+        const setReferenceBorder = (node, event) => {
+            const active = activeIds.has(event.referenceId);
+            const border = active ? "#000000" : node.color.background;
+            node.color.border = border;
+            node.color.hover.border = border;
+            node.color.highlight.border = border;
+            if (!active) node.borderWidth = 0;
+            node.borderWidthSelected = node.borderWidth;
+        };
+
+        setReferenceBorder(baseNode, centerEvent);
+        for (const ring of overlayNodes) {
+            const index = ring.vhObjectRing.ringIndexFromInner - 1;
+            setReferenceBorder(ring, ringEvents[index]);
+        }
 
         if (overlayNodes.length > 0) {
             visGraph.nodes.unshift(...overlayNodes);
